@@ -46,21 +46,25 @@ bao secrets enable -path=secret kv-v2
 
 ### 2. Create the provisioner's policy
 
-```sh
-bao policy write repo-provisioner-api - <<'POLICY'
-# Manage repo-scoped read-only policies (org name in lowercase)
-path "sys/policies/acl/ro-glueops-*" {
-  capabilities = ["create", "update", "read", "delete"]
-}
+List the organizations to allow, spelled as on GitHub and separated by commas:
 
-# Manage repo-scoped JWT roles (org name spelled as in ALLOWED_GITHUB_ORG)
-path "auth/jwt/role/github-GlueOps-*" {
-  capabilities = ["create", "update", "read", "delete"]
-}
-POLICY
+```sh
+export ALLOWED_GITHUB_ORG=GlueOps
 ```
 
-To allow more organizations, add both rules for each one. For `internal-GlueOps`, the paths are `ro-internal-glueops-*` and `github-internal-GlueOps-*`.
+Print the policy for them and check it. This needs Go, but no OpenBao access:
+
+```sh
+go run . policy
+```
+
+Then apply it. **This replaces the whole policy**, so any rules added by hand are lost:
+
+```sh
+go run . policy | bao policy write repo-provisioner-api -
+```
+
+To change the organizations later, run `unset ALLOWED_GITHUB_ORG` so your shell doesn't override `.env`. Then update it in `.env`, apply the policy again, and restart the API.
 
 > **Warning:** Treat the provisioner's AppRole credentials as admin-equivalent. They can't read secrets directly, but they can create roles and policies that grant access to anything.
 
@@ -95,7 +99,7 @@ OPENBAO_ADDR=$BAO_ADDR
 OPENBAO_ROLE_ID=$(bao read -field=role_id auth/approle/role/repo-provisioner/role-id)
 OPENBAO_SECRET_ID=$(bao write -f -field=secret_id auth/approle/role/repo-provisioner/secret-id)
 PROVISIONER_API_KEY=$(openssl rand -hex 32)
-ALLOWED_GITHUB_ORG=GlueOps
+ALLOWED_GITHUB_ORG=${ALLOWED_GITHUB_ORG:-GlueOps}
 ENV
 )
 ```
@@ -225,6 +229,17 @@ curl --fail-with-body -X DELETE http://localhost:8080/v1/repos \
    ```
 
 Tokens already issued from the old `secret_id` can last up to an hour. If it leaked, revoke them too.
+
+## Test access end to end
+
+The [`e2e` workflow](.github/workflows/e2e.yaml) checks that this repository can read its own secrets from OpenBao, but not another repository's. Run it from the Actions tab. It also runs on pull requests that change it. The API doesn't need to be running.
+
+Before the first run, provision `internal-GlueOps/propolis` and `internal-GlueOps/propolis-dummy`, which doesn't need to exist on GitHub. Then add a secret for each:
+
+```sh
+bao kv put -mount=secret internal-GlueOps/propolis/e2e value=allowed
+bao kv put -mount=secret internal-GlueOps/propolis-dummy/e2e value=denied
+```
 
 ## Release
 
