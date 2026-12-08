@@ -1,0 +1,6 @@
+# Allow only what the build needs, so .env can never reach an image
+*
+!go.mod
+!go.sum
+!*.go
+*_test.go

@@ -3,6 +3,7 @@ module github.com/internal-GlueOps/propolis
 go 1.27.4
 
 require (
+	github.com/joho/godotenv v1.5.1
 	github.com/openbao/openbao/api/auth/approle/v2 v2.7.0
 	github.com/openbao/openbao/api/v2 v2.7.1
 )

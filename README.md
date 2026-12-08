@@ -84,15 +84,23 @@ The `secret_id` never expires, so [rotate it](#rotate-the-secret_id) regularly. 
 
 ## Run the API
 
-You need Go at the version in `go.mod` or later. These commands load the credentials without printing them. For a deployment, put the same values in your secret store.
+### 1. Create `.env`
+
+The API reads its settings from environment variables, or from a `.env` file in the directory it starts in. This creates the file without putting any secrets in your shell history. It replaces an existing `.env` and generates a new API key:
 
 ```sh
-export OPENBAO_ADDR="$BAO_ADDR"
-export OPENBAO_ROLE_ID="$(bao read -field=role_id auth/approle/role/repo-provisioner/role-id)"
-export OPENBAO_SECRET_ID="$(bao write -f -field=secret_id auth/approle/role/repo-provisioner/secret-id)"
-export PROVISIONER_API_KEY="$(openssl rand -hex 32)"
-go run .
+rm -f .env
+(umask 077 && cat > .env <<ENV
+OPENBAO_ADDR=$BAO_ADDR
+OPENBAO_ROLE_ID=$(bao read -field=role_id auth/approle/role/repo-provisioner/role-id)
+OPENBAO_SECRET_ID=$(bao write -f -field=secret_id auth/approle/role/repo-provisioner/secret-id)
+PROVISIONER_API_KEY=$(openssl rand -hex 32)
+ALLOWED_GITHUB_ORG=GlueOps
+ENV
+)
 ```
+
+Git and Docker builds ignore `.env`. For a deployment, put the same values in your secret store.
 
 | Variable | Required | Description |
 |---|---|---|
@@ -103,13 +111,33 @@ go run .
 | `ALLOWED_GITHUB_ORG` | No | Comma-separated organizations, spelled as on GitHub. Default: `GlueOps` |
 | `LISTEN_ADDR` | No | Default: `:8080` |
 
+Don't put quotes around values in `.env`: `docker run --env-file` would treat them as part of the value.
+
+### 2. Start it
+
+From source, with Go at the version in `go.mod` or later:
+
+```sh
+go run .
+```
+
+Or from a [released image](#release). The package is private by default, so first run `docker login ghcr.io` with a token that has `read:packages`:
+
+```sh
+docker run --rm --env-file .env -p 127.0.0.1:8080:8080 ghcr.io/internal-glueops/propolis:latest
+```
+
 The API serves plain HTTP. Put it behind TLS if it's reachable from other machines.
 
 ## Give a repository access
 
 ### 1. Provision it
 
-Spell the repository exactly as on GitHub, including upper and lower case. Run this where `PROVISIONER_API_KEY` is set:
+Spell the repository exactly as on GitHub, including upper and lower case. Load the API key from `.env`, then call the API:
+
+```sh
+set -a; . ./.env; set +a
+```
 
 ```sh
 curl --fail-with-body -X POST http://localhost:8080/v1/repos \
@@ -188,7 +216,7 @@ curl --fail-with-body -X DELETE http://localhost:8080/v1/repos \
    bao list auth/approle/role/repo-provisioner/secret-id
    ```
 
-2. Create a new `secret_id` as in [Run the API](#run-the-api), and restart the API with it.
+2. [Create `.env`](#1-create-env) again, and restart the API with it. This also changes the API key, so update its callers.
 3. Destroy each old one:
 
    ```sh
@@ -197,6 +225,18 @@ curl --fail-with-body -X DELETE http://localhost:8080/v1/repos \
    ```
 
 Tokens already issued from the old `secret_id` can last up to an hour. If it leaked, revoke them too.
+
+## Release
+
+Pushing a version tag runs the tests, then publishes the image for amd64 and arm64 to `ghcr.io/internal-glueops/propolis`. Tag a commit that's already on `main`:
+
+```sh
+git checkout main && git pull --ff-only
+git tag -a v0.1.0 -m "v0.1.0"
+git push origin v0.1.0
+```
+
+The image is tagged with the version and the short commit SHA. Stable versions also become `latest`; pre-releases such as `v0.2.0-rc.1` don't.
 
 ## Troubleshooting
 

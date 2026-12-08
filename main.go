@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/joho/godotenv"
 	"github.com/openbao/openbao/api/auth/approle/v2"
 	bao "github.com/openbao/openbao/api/v2"
 )
@@ -284,6 +285,7 @@ func manageTokenLifecycle(client *bao.Client, auth bao.AuthMethod, secret *bao.S
 }
 
 func mustEnv(k string) string {
+	_ = godotenv.Load()
 	v := os.Getenv(k)
 	if v == "" {
 		log.Fatalf("missing required env var: %s", k)
