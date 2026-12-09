@@ -1,0 +1,85 @@
+name: e2e
+
+# Checks, against the real OpenBao, that this repository can read its own
+# secrets but not another repository's. See the README for setup.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/e2e.yaml
+
+permissions:
+  id-token: write # required to request the GitHub OIDC token
+
+jobs:
+  access:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      OPENBAO_ADDR: https://vault.glueopshosted.com
+    steps:
+      - name: Check access
+        shell: bash
+        run: |
+          set -euo pipefail
+          OTHER="$GITHUB_REPOSITORY-dummy"
+          BODY="$RUNNER_TEMP/body.json"
+          FAILED=0
+
+          pass() { echo "PASS: $1"; }
+          fail() { echo "::error::$1"; FAILED=1; }
+          # These print the HTTP status and leave the response in $BODY
+          request() { curl -sS --max-time 30 -o "$BODY" -w '%{http_code}' "$@"; }
+          login() {
+            jq -n --arg role "github-${1/\//-}" --arg jwt "$JWT" '{role: $role, jwt: $jwt}' |
+              request -d @- "$OPENBAO_ADDR/v1/auth/jwt/login"
+          }
+          read_secret() { request -H "X-Vault-Token: $BAO_TOKEN" "$OPENBAO_ADDR/v1/secret/data/$1/e2e"; }
+          # Prints only OpenBao's error messages, never a token or secret
+          errors() { jq -r '(.errors // []) | join("; ")' "$BODY"; }
+
+          JWT=$(curl -sS --fail-with-body --max-time 30 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://github.com/$GITHUB_REPOSITORY_OWNER" | jq -er .value)
+          echo "::add-mask::$JWT"
+
+          # The checks mean nothing unless this login works, so stop if it fails
+          STATUS=$(login "$GITHUB_REPOSITORY")
+          if [ "$STATUS" != 200 ]; then
+            echo "::error::Could not log in as $GITHUB_REPOSITORY: $STATUS $(errors)"
+            exit 1
+          fi
+          BAO_TOKEN=$(jq -er .auth.client_token "$BODY")
+          echo "::add-mask::$BAO_TOKEN"
+
+          # 1. It can read its own secret
+          STATUS=$(read_secret "$GITHUB_REPOSITORY")
+          if [ "$STATUS" = 200 ] && [ "$(jq -r .data.data.value "$BODY")" = allowed ]; then
+            pass "read its own secret"
+          else
+            fail "Expected to read $GITHUB_REPOSITORY/e2e with value=allowed, got $STATUS $(errors)"
+          fi
+
+          # 2. It can't read another repository's secret. Only 403 proves that:
+          # a missing secret it had access to would be 404.
+          STATUS=$(read_secret "$OTHER")
+          if [ "$STATUS" = 403 ]; then
+            pass "denied another repository's secret"
+          else
+            fail "Expected 403 reading $OTHER/e2e, got $STATUS $(errors)"
+          fi
+
+          # 3. It can't use another repository's role. The error must name the
+          # claim: logging in with a role that doesn't exist fails too.
+          STATUS=$(login "$OTHER")
+          ERRORS=$(errors)
+          if [ "$STATUS" = 400 ] && [[ "$ERRORS" == *'claim "repository" does not match'* ]]; then
+            pass "denied another repository's role"
+          else
+            fail "Expected a repository claim mismatch logging in as $OTHER, got $STATUS $ERRORS"
+          fi
+
+          rm -f "$BODY"
+          curl -sS --max-time 30 -o /dev/null -X POST -H "X-Vault-Token: $BAO_TOKEN" \
+            "$OPENBAO_ADDR/v1/auth/token/revoke-self" || true
+          exit "$FAILED"
