@@ -230,6 +230,16 @@ curl --fail-with-body -X DELETE http://localhost:8080/v1/repos \
 
 Tokens already issued from the old `secret_id` can last up to an hour. If it leaked, revoke them too.
 
+## Test the API
+
+This runs the real API against a throwaway OpenBao in Docker, and checks the access it grants and removes. It doesn't use `.env` or the real OpenBao. CI runs it on every pull request and release.
+
+```sh
+./test/api.sh
+```
+
+It needs Docker, Go, `curl`, `jq` and `openssl`.
+
 ## Test access end to end
 
 The [`e2e` workflow](.github/workflows/e2e.yaml) checks that this repository can read its own secrets from OpenBao, but not another repository's. Run it from the Actions tab. It also runs on pull requests that change it. The API doesn't need to be running.
