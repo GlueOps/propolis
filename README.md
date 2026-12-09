@@ -1,1 +1,275 @@
-# template
+# propolis
+
+An HTTP API that gives a GitHub repository read-only access to its own secrets in OpenBao. GitHub Actions workflows log in with GitHub OIDC, so no OpenBao credentials are stored in GitHub.
+
+Provisioning `GlueOps/example` creates:
+
+| What | Name |
+|---|---|
+| JWT role, usable only by that repository's workflows | `github-GlueOps-example` |
+| Policy with read access to `secret/GlueOps/example/*` | `ro-glueops-example` |
+
+**Any workflow on any branch of the repository can read its secrets.** The role checks the repository, not the branch or environment.
+
+## Set up OpenBao
+
+Do this once. You need the `bao` CLI, logged in as an admin:
+
+```sh
+export BAO_ADDR=https://vault.glueopshosted.com
+bao login
+```
+
+### 1. Check the JWT and secrets mounts
+
+```sh
+bao read auth/jwt/config
+bao secrets list -detailed
+```
+
+You need `auth/jwt` configured for GitHub, and a KV version 2 mount at `secret/`. If both are there, go to step 2.
+
+If `auth/jwt` is missing, create it. Don't run this over an existing config, because it replaces it:
+
+```sh
+bao auth enable jwt
+bao write auth/jwt/config \
+    oidc_discovery_url="https://token.actions.githubusercontent.com" \
+    bound_issuer="https://token.actions.githubusercontent.com"
+```
+
+If `secret/` is missing, create it:
+
+```sh
+bao secrets enable -path=secret kv-v2
+```
+
+### 2. Create the provisioner's policy
+
+List the organizations to allow, spelled as on GitHub and separated by commas:
+
+```sh
+export ALLOWED_GITHUB_ORG=GlueOps
+```
+
+Print the policy for them and check it. This needs Go, but no OpenBao access:
+
+```sh
+go run . policy
+```
+
+Then apply it. **This replaces the whole policy**, so any rules added by hand are lost:
+
+```sh
+go run . policy | bao policy write repo-provisioner-api -
+```
+
+To change the organizations later, run `unset ALLOWED_GITHUB_ORG` so your shell doesn't override `.env`. Then update it in `.env`, apply the policy again, and restart the API.
+
+> **Warning:** Treat the provisioner's AppRole credentials as admin-equivalent. They can't read secrets directly, but they can create roles and policies that grant access to anything.
+
+### 3. Create the AppRole
+
+If AppRole is already enabled, the first command fails with `path is already in use`. That's safe to ignore.
+
+```sh
+bao auth enable approle
+```
+
+```sh
+bao write auth/approle/role/repo-provisioner \
+    token_policies="repo-provisioner-api" \
+    token_ttl="15m" \
+    token_max_ttl="1h" \
+    secret_id_ttl="0"
+```
+
+The `secret_id` never expires, so [rotate it](#rotate-the-secret_id) regularly. If the API has a fixed IP, also set `secret_id_bound_cidrs`. Don't set `secret_id_num_uses`: the API reuses the `secret_id` each time it logs in again.
+
+## Run the API
+
+### 1. Create `.env`
+
+The API reads its settings from environment variables, or from a `.env` file in the directory it starts in. This creates the file without putting any secrets in your shell history. It replaces an existing `.env` and generates a new API key:
+
+```sh
+rm -f .env
+(umask 077 && cat > .env <<ENV
+OPENBAO_ADDR=$BAO_ADDR
+OPENBAO_ROLE_ID=$(bao read -field=role_id auth/approle/role/repo-provisioner/role-id)
+OPENBAO_SECRET_ID=$(bao write -f -field=secret_id auth/approle/role/repo-provisioner/secret-id)
+PROVISIONER_API_KEY=$(openssl rand -hex 32)
+ALLOWED_GITHUB_ORG=${ALLOWED_GITHUB_ORG:-GlueOps}
+ENV
+)
+```
+
+Git and Docker builds ignore `.env`. For a deployment, put the same values in your secret store.
+
+| Variable | Required | Description |
+|---|---|---|
+| `OPENBAO_ADDR` | Yes | OpenBao URL |
+| `OPENBAO_ROLE_ID` | Yes | AppRole `role_id` |
+| `OPENBAO_SECRET_ID` | Yes | AppRole `secret_id` |
+| `PROVISIONER_API_KEY` | Yes | Key that callers of this API must send |
+| `ALLOWED_GITHUB_ORG` | No | Comma-separated organizations, spelled as on GitHub. Default: `GlueOps` |
+| `LISTEN_ADDR` | No | Default: `:8080` |
+
+Don't put quotes around values in `.env`: `docker run --env-file` would treat them as part of the value.
+
+### 2. Start it
+
+From source, with Go at the version in `go.mod` or later:
+
+```sh
+go run .
+```
+
+Or from a [released image](#release). The package is private by default, so first run `docker login ghcr.io` with a token that has `read:packages`:
+
+```sh
+docker run --rm --env-file .env -p 127.0.0.1:8080:8080 ghcr.io/glueops/propolis:latest
+```
+
+The API serves plain HTTP. Put it behind TLS if it's reachable from other machines.
+
+## Give a repository access
+
+### 1. Provision it
+
+Spell the repository exactly as on GitHub, including upper and lower case. Load the API key from `.env`, then call the API:
+
+```sh
+set -a; . ./.env; set +a
+```
+
+```sh
+curl --fail-with-body -X POST http://localhost:8080/v1/repos \
+    -H "Authorization: Bearer $PROVISIONER_API_KEY" \
+    -d '{"repo_url":"GlueOps/example"}'
+```
+
+### 2. Add a secret
+
+As an OpenBao admin, store the secret under `secret/<org>/<repo>/`. `kv put` replaces every key already at that path; to change one key, use `kv patch`.
+
+```sh
+bao kv put -mount=secret GlueOps/example/config test_key=example-value
+```
+
+### 3. Add a workflow
+
+Based on the [working test in `GlueOps/waggle`](https://github.com/GlueOps/waggle/blob/main/.github/workflows/boaTest.yml). Save it as `.github/workflows/openbao.yml` in the repository:
+
+```yaml
+name: OpenBao
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write # required to request the GitHub OIDC token
+  contents: read
+
+jobs:
+  read-secret:
+    runs-on: ubuntu-latest
+    env:
+      OPENBAO_ADDR: https://vault.glueopshosted.com
+    steps:
+      - name: Read secret from OpenBao
+        run: |
+          set -euo pipefail
+
+          # Get a GitHub OIDC token. The audience must match the JWT role.
+          JWT=$(curl -sS --fail-with-body \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://github.com/$GITHUB_REPOSITORY_OWNER" | jq -er .value)
+          echo "::add-mask::$JWT"
+
+          # Exchange it for an OpenBao token. GlueOps/example uses role github-GlueOps-example.
+          LOGIN=$(jq -n --arg role "github-${GITHUB_REPOSITORY/\//-}" --arg jwt "$JWT" '{role: $role, jwt: $jwt}' |
+            curl -sS --fail-with-body -d @- "$OPENBAO_ADDR/v1/auth/jwt/login") || { echo "Login failed: $LOGIN"; exit 1; }
+          BAO_TOKEN=$(jq -er .auth.client_token <<<"$LOGIN")
+          echo "::add-mask::$BAO_TOKEN"
+
+          # Read secret/<org>/<repo>/config
+          SECRET=$(curl -sS --fail-with-body -H "X-Vault-Token: $BAO_TOKEN" \
+            "$OPENBAO_ADDR/v1/secret/data/$GITHUB_REPOSITORY/config") || { echo "Read failed: $SECRET"; exit 1; }
+          TEST_KEY=$(jq -er .data.data.test_key <<<"$SECRET")
+          echo "::add-mask::$TEST_KEY"
+
+          # Use the secret here. This only proves it was found.
+          echo "Read test_key (length: ${#TEST_KEY})"
+```
+
+## Remove a repository's access
+
+This deletes the role and policy, but not the secrets.
+
+```sh
+curl --fail-with-body -X DELETE http://localhost:8080/v1/repos \
+    -H "Authorization: Bearer $PROVISIONER_API_KEY" \
+    -d '{"repo_url":"GlueOps/example"}'
+```
+
+## Rotate the secret_id
+
+1. Note the accessors of the current `secret_id`s:
+
+   ```sh
+   bao list auth/approle/role/repo-provisioner/secret-id
+   ```
+
+2. [Create `.env`](#1-create-env) again, and restart the API with it. This also changes the API key, so update its callers.
+3. Destroy each old one:
+
+   ```sh
+   bao write auth/approle/role/repo-provisioner/secret-id-accessor/destroy \
+       secret_id_accessor="<old accessor>"
+   ```
+
+Tokens already issued from the old `secret_id` can last up to an hour. If it leaked, revoke them too.
+
+## Test the API
+
+This runs the real API against a throwaway OpenBao in Docker, and checks the access it grants and removes. It doesn't use `.env` or the real OpenBao. CI runs it on every pull request and release.
+
+```sh
+./test/api.sh
+```
+
+It needs Docker, Go, `curl`, `jq` and `openssl`.
+
+## Test access end to end
+
+The [`e2e` workflow](.github/workflows/e2e.yaml) checks that this repository can read its own secrets from OpenBao, but not another repository's. Run it from the Actions tab. It also runs on pull requests that change it. The API doesn't need to be running.
+
+Before the first run, provision `GlueOps/propolis` and `GlueOps/propolis-dummy`, which doesn't need to exist on GitHub. Then add a secret for each:
+
+```sh
+bao kv put -mount=secret GlueOps/propolis/e2e value=allowed
+bao kv put -mount=secret GlueOps/propolis-dummy/e2e value=denied
+```
+
+## Release
+
+Pushing a version tag runs the tests, then publishes the image for amd64 and arm64 to `ghcr.io/glueops/propolis`. Tag a commit that's already on `main`:
+
+```sh
+git checkout main && git pull --ff-only
+git tag -a v0.1.0 -m "v0.1.0"
+git push origin v0.1.0
+```
+
+The image is tagged with the version and the short commit SHA. Stable versions also become `latest`; pre-releases such as `v0.2.0-rc.1` don't.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| API returns 400 | The organization isn't in `ALLOWED_GITHUB_ORG`, or the repository name is invalid |
+| API returns 409 | The role belongs to another repository, or to this one with different casing. If the casing was wrong, `DELETE` the repository and provision it again |
+| API returns 500 | OpenBao refused the request; see the API log. Check the organization's policy rules and the `auth/jwt` mount |
+| Workflow login fails | The repository isn't provisioned, its casing is wrong, or `id-token: write` is missing |
+| Workflow gets 403 reading a secret | The path isn't under `secret/<org>/<repo>/` |
+| Workflow gets 404 reading a secret | The secret doesn't exist |
