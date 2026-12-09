@@ -128,7 +128,7 @@ go run .
 Or from a [released image](#release). The package is private by default, so first run `docker login ghcr.io` with a token that has `read:packages`:
 
 ```sh
-docker run --rm --env-file .env -p 127.0.0.1:8080:8080 ghcr.io/internal-glueops/propolis:latest
+docker run --rm --env-file .env -p 127.0.0.1:8080:8080 ghcr.io/glueops/propolis:latest
 ```
 
 The API serves plain HTTP. Put it behind TLS if it's reachable from other machines.
@@ -244,16 +244,16 @@ It needs Docker, Go, `curl`, `jq` and `openssl`.
 
 The [`e2e` workflow](.github/workflows/e2e.yaml) checks that this repository can read its own secrets from OpenBao, but not another repository's. Run it from the Actions tab. It also runs on pull requests that change it. The API doesn't need to be running.
 
-Before the first run, provision `internal-GlueOps/propolis` and `internal-GlueOps/propolis-dummy`, which doesn't need to exist on GitHub. Then add a secret for each:
+Before the first run, provision `GlueOps/propolis` and `GlueOps/propolis-dummy`, which doesn't need to exist on GitHub. Then add a secret for each:
 
 ```sh
-bao kv put -mount=secret internal-GlueOps/propolis/e2e value=allowed
-bao kv put -mount=secret internal-GlueOps/propolis-dummy/e2e value=denied
+bao kv put -mount=secret GlueOps/propolis/e2e value=allowed
+bao kv put -mount=secret GlueOps/propolis-dummy/e2e value=denied
 ```
 
 ## Release
 
-Pushing a version tag runs the tests, then publishes the image for amd64 and arm64 to `ghcr.io/internal-glueops/propolis`. Tag a commit that's already on `main`:
+Pushing a version tag runs the tests, then publishes the image for amd64 and arm64 to `ghcr.io/glueops/propolis`. Tag a commit that's already on `main`:
 
 ```sh
 git checkout main && git pull --ff-only

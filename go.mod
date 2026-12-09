@@ -1,4 +1,4 @@
-module github.com/internal-GlueOps/propolis
+module github.com/GlueOps/propolis
 
 go 1.27.4
 

@@ -86,7 +86,7 @@ bao auth enable approle
 (cd "$WORK" && ALLOWED_GITHUB_ORG=$ORGS ./propolis policy) | bao policy write repo-provisioner-api -
 bao write auth/approle/role/repo-provisioner token_policies=repo-provisioner-api token_ttl=15m
 for repo in propolis propolis-dummy; do
-  bao kv put -mount=secret "internal-GlueOps/$repo/e2e" value="$repo" >/dev/null
+  bao kv put -mount=secret "GlueOps/$repo/e2e" value="$repo" >/dev/null
 done
 
 echo "--- Start the API"
@@ -114,29 +114,29 @@ check "organization not allowed on removal" 400 "$(api DELETE fake-GlueOps/propo
 check "rejected requests created nothing" "" "$(created)"
 
 echo "--- Provisioning"
-check "login before provisioning" 400 "$(login github-internal-GlueOps-propolis internal-GlueOps/propolis)"
-check "provision" 200 "$(api POST internal-GlueOps/propolis)"
-check "provision another repository" 200 "$(api POST internal-GlueOps/propolis-dummy)"
-check "provision again" 200 "$(api POST internal-GlueOps/propolis)"
-check "different casing" 409 "$(api POST internal-GlueOps/Propolis)"
+check "login before provisioning" 400 "$(login github-GlueOps-propolis GlueOps/propolis)"
+check "provision" 200 "$(api POST GlueOps/propolis)"
+check "provision another repository" 200 "$(api POST GlueOps/propolis-dummy)"
+check "provision again" 200 "$(api POST GlueOps/propolis)"
+check "different casing" 409 "$(api POST GlueOps/Propolis)"
 check "created only those roles and policies" \
-  "github-internal-glueops-propolis github-internal-glueops-propolis-dummy ro-internal-glueops-propolis ro-internal-glueops-propolis-dummy" "$(created)"
+  "github-glueops-propolis github-glueops-propolis-dummy ro-glueops-propolis ro-glueops-propolis-dummy" "$(created)"
 
 echo "--- Access granted"
-check "log in" 200 "$(login github-internal-GlueOps-propolis internal-GlueOps/propolis)"
+check "log in" 200 "$(login github-GlueOps-propolis GlueOps/propolis)"
 TOKEN=$(jq -r '.auth.client_token // empty' "$BODY")
-check "read its own secret" 200 "$(read_secret internal-GlueOps/propolis/e2e)"
+check "read its own secret" 200 "$(read_secret GlueOps/propolis/e2e)"
 check "value of its own secret" propolis "$(jq -r .data.data.value "$BODY")"
-check "read another repository's secret" 403 "$(read_secret internal-GlueOps/propolis-dummy/e2e)"
-check "write its own secret" 403 "$(request -H "X-Vault-Token: $TOKEN" -d '{"data":{"value":"x"}}' "$OPENBAO/v1/secret/data/internal-GlueOps/propolis/e2e")"
-check "use another repository's role" 400 "$(login github-internal-GlueOps-propolis-dummy internal-GlueOps/propolis)"
-check "log in with the wrong audience" 400 "$(login github-internal-GlueOps-propolis internal-GlueOps/propolis https://github.com/fake-GlueOps)"
+check "read another repository's secret" 403 "$(read_secret GlueOps/propolis-dummy/e2e)"
+check "write its own secret" 403 "$(request -H "X-Vault-Token: $TOKEN" -d '{"data":{"value":"x"}}' "$OPENBAO/v1/secret/data/GlueOps/propolis/e2e")"
+check "use another repository's role" 400 "$(login github-GlueOps-propolis-dummy GlueOps/propolis)"
+check "log in with the wrong audience" 400 "$(login github-GlueOps-propolis GlueOps/propolis https://github.com/fake-GlueOps)"
 
 echo "--- Removal"
-check "remove" 200 "$(api DELETE internal-GlueOps/propolis)"
-check "log in after removal" 400 "$(login github-internal-GlueOps-propolis internal-GlueOps/propolis)"
-check "existing token after removal" 403 "$(read_secret internal-GlueOps/propolis/e2e)"
-check "left the other repository alone" "github-internal-glueops-propolis-dummy ro-internal-glueops-propolis-dummy" "$(created)"
-check "log in to the other repository" 200 "$(login github-internal-GlueOps-propolis-dummy internal-GlueOps/propolis-dummy)"
+check "remove" 200 "$(api DELETE GlueOps/propolis)"
+check "log in after removal" 400 "$(login github-GlueOps-propolis GlueOps/propolis)"
+check "existing token after removal" 403 "$(read_secret GlueOps/propolis/e2e)"
+check "left the other repository alone" "github-glueops-propolis-dummy ro-glueops-propolis-dummy" "$(created)"
+check "log in to the other repository" 200 "$(login github-GlueOps-propolis-dummy GlueOps/propolis-dummy)"
 
 exit "$FAILED"
