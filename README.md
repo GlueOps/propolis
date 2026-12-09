@@ -90,14 +90,17 @@ The `secret_id` never expires, so [rotate it](#rotate-the-secret_id) regularly. 
 
 ### 1. Create `.env`
 
-The API reads its settings from environment variables, or from a `.env` file in the directory it starts in. This creates the file without putting any secrets in your shell history. It replaces an existing `.env` and generates a new API key:
+The API reads its settings from environment variables, or from a `.env` file in the directory it starts in. This creates the file without putting any secrets in your shell history. It replaces an existing `.env` and generates a new API key.
+
+Set `DEPLOYMENT` to a name for where this `.env` will be used, such as its hostname. It labels the new `secret_id`, so you can [tell it apart](#see-which-secret_id-is-which) from others later.
 
 ```sh
+DEPLOYMENT=propolis.example.com
 rm -f .env
 (umask 077 && cat > .env <<ENV
 OPENBAO_ADDR=$BAO_ADDR
 OPENBAO_ROLE_ID=$(bao read -field=role_id auth/approle/role/repo-provisioner/role-id)
-OPENBAO_SECRET_ID=$(bao write -f -field=secret_id auth/approle/role/repo-provisioner/secret-id)
+OPENBAO_SECRET_ID=$(bao write -field=secret_id auth/approle/role/repo-provisioner/secret-id metadata="{\"deployment\":\"$DEPLOYMENT\",\"created_by\":\"$USER\"}")
 PROVISIONER_API_KEY=$(openssl rand -hex 32)
 ALLOWED_GITHUB_ORG=${ALLOWED_GITHUB_ORG:-GlueOps}
 ENV
@@ -214,14 +217,29 @@ curl --fail-with-body -X DELETE http://localhost:8080/v1/repos \
 
 ## Rotate the secret_id
 
-1. Note the accessors of the current `secret_id`s:
+The role can have several `secret_id`s at once, for example one per deployment. Each has an accessor: you use it to look up or destroy that `secret_id`, but it can't be used to log in. OpenBao shows the `secret_id` itself only once, when it's created.
 
-   ```sh
-   bao list auth/approle/role/repo-provisioner/secret-id
-   ```
+### See which secret_id is which
 
-2. [Create `.env`](#1-create-env) again, and restart the API with it. This also changes the API key, so update its callers.
-3. Destroy each old one:
+`bao list` shows only accessors. This shows each one's label and dates:
+
+```sh
+for a in $(bao list -format=json auth/approle/role/repo-provisioner/secret-id | jq -r '.[]'); do
+  bao write -format=json auth/approle/role/repo-provisioner/secret-id-accessor/lookup secret_id_accessor="$a" |
+    jq -c --arg a "$a" '{accessor: $a, created: .data.creation_time, expires: (.data.expiration_time | if startswith("0001-") then "never" else . end), metadata: .data.metadata}'
+done
+```
+
+A `secret_id` created without a label has empty metadata. Tell those apart by when they were created.
+
+### Replace one
+
+1. Find the accessor of the `secret_id` you're replacing, with the loop above.
+2. [Create `.env`](#1-create-env) again with the same `DEPLOYMENT`, and restart the API with it. This also changes the API key, so update its callers.
+
+   The API reads its settings only when it starts, so editing them doesn't affect the running API. The only downtime is the restart. If you're also updating the image, pull it first.
+3. Check the API started: `GET /healthz` should return 200.
+4. Destroy the old `secret_id`:
 
    ```sh
    bao write auth/approle/role/repo-provisioner/secret-id-accessor/destroy \
