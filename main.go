@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +24,9 @@ import (
 var (
 	validSegment = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 	validOrg     = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
+	// A tenant is a domain, so it can't be mistaken for an environment on its own.
+	validTenant = regexp.MustCompile(`^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)+$`)
+	validEnv    = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 )
 
 type ProvisionRequest struct {
@@ -32,7 +37,8 @@ type Server struct {
 	baoClient   *bao.Client
 	apiKey      string
 	allowedOrgs []string
-	mu          sync.Mutex // makes the role ownership check and the writes after it atomic
+	managed     map[string]string // workspace organization -> captain organization
+	mu          sync.Mutex        // makes the role ownership check and the writes after it atomic
 }
 
 func main() {
@@ -44,19 +50,23 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid ALLOWED_GITHUB_ORG: %v", err)
 	}
+	managed, err := parseManaged(os.Getenv("ALLOWED_MANAGED_SECRETS"), allowedOrgs)
+	if err != nil {
+		log.Fatalf("invalid ALLOWED_MANAGED_SECRETS: %v", err)
+	}
 
 	switch args := os.Args[1:]; {
 	case len(args) == 0:
-		serve(allowedOrgs)
+		serve(allowedOrgs, managed)
 	case len(args) == 1 && args[0] == "policy":
-		fmt.Print(provisionerPolicy(allowedOrgs))
+		fmt.Print(provisionerPolicy(allowedOrgs, managed))
 	default:
 		fmt.Fprint(os.Stderr, "usage:\n  propolis         run the API\n  propolis policy  print the OpenBao policy the API needs\n")
 		os.Exit(2)
 	}
 }
 
-func serve(allowedOrgs []string) {
+func serve(allowedOrgs []string, managed map[string]string) {
 	baoAddr := mustEnv("OPENBAO_ADDR")
 	roleID := mustEnv("OPENBAO_ROLE_ID")
 	secretID := mustEnv("OPENBAO_SECRET_ID")
@@ -86,6 +96,7 @@ func serve(allowedOrgs []string) {
 		baoClient:   client,
 		apiKey:      apiKey,
 		allowedOrgs: allowedOrgs,
+		managed:     managed,
 	}
 
 	mux := http.NewServeMux()
@@ -113,59 +124,74 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	readPath, managedPath, err := secretPaths(org, repo, s.managed)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	policyName := policyNameFor(org, repo)
 	roleName := roleNameFor(org, repo)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.checkRoleOwner(w, roleName, func(owner string) bool { return owner == org+"/"+repo }) {
+	isOwner := func(owner string) bool { return owner == org+"/"+repo }
+	if !s.checkRoleOwner(w, roleName, isOwner) {
 		return
 	}
-
-	// 1. Upsert read-only KV v2 policy
-	hcl := fmt.Sprintf(`
-path "secret/data/%s/%s/*" {
-  capabilities = ["read"]
-}
-
-path "secret/metadata/%s/%s/*" {
-  capabilities = ["list"]
-}
-`, org, repo, org, repo)
-
-	if err := s.baoClient.Sys().PutPolicy(policyName, hcl); err != nil {
-		logBaoError("writing policy "+policyName, err)
-		http.Error(w, "failed to write policy", http.StatusInternalServerError)
+	writeRole := writeRoleNameFor(org, repo)
+	ownsWrite := false
+	if managedPath != "" {
+		if !s.checkRoleOwner(w, writeRole, isOwner) {
+			return
+		}
+	} else if owner, exists, ok := s.roleOwner(w, writeRole); !ok {
 		return
+	} else {
+		ownsWrite = exists && isOwner(owner)
 	}
 
-	// 2. Upsert GitHub OIDC JWT role
-	roleData := map[string]any{
-		"role_type":       "jwt",
-		"bound_audiences": []string{fmt.Sprintf("https://github.com/%s", org)},
-		"bound_claims": map[string]any{
-			"repository": fmt.Sprintf("%s/%s", org, repo),
-		},
-		"user_claim":     "repository",
-		"token_policies": []string{policyName},
-		"token_ttl":      "15m",
-		"token_max_ttl":  "30m",
-	}
-
-	if _, err := s.baoClient.Logical().Write(fmt.Sprintf("auth/jwt/role/%s", roleName), roleData); err != nil {
-		logBaoError("writing role "+roleName, err)
-		http.Error(w, "failed to write jwt role", http.StatusInternalServerError)
+	ok := s.putAccess(w, org, repo, access{
+		role: roleName, policy: policyName, hcl: repoPolicy(readPath, managedPath, false), ttl: "15m", maxTTL: "30m",
+	})
+	if !ok {
 		return
+	}
+	if managedPath != "" {
+		ok = s.putAccess(w, org, repo, access{
+			role: writeRole, policy: writePolicyNameFor(org, repo), hcl: repoPolicy(readPath, managedPath, true),
+			// Only reviewed code: pull requests and other branches have another ref,
+			// and pull_request_target has the ref of main but another event.
+			claims: map[string]any{"ref": "refs/heads/main", "event_name": []string{"push", "workflow_dispatch"}},
+			// Long enough to wait for someone to approve an apply.
+			ttl: "1h", maxTTL: "1h",
+		})
+		if !ok {
+			return
+		}
+	} else if ownsWrite {
+		// Managed secrets were turned off since it was last provisioned.
+		if err := s.deleteAccess(writeRole, writePolicyNameFor(org, repo)); err != nil {
+			logBaoError("removing write access of "+org+"/"+repo, err)
+			http.Error(w, "failed to remove write access", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{
+	resp := map[string]string{
 		"status":      "provisioned",
 		"repository":  fmt.Sprintf("%s/%s", org, repo),
 		"role":        roleName,
 		"policy":      policyName,
-		"secret_path": fmt.Sprintf("secret/data/%s/%s/*", org, repo),
-	})
+		"secret_path": fmt.Sprintf("secret/data/%s/*", readPath),
+	}
+	if managedPath != "" {
+		resp["managed_secret_path"] = fmt.Sprintf("secret/data/%s/*", managedPath)
+		resp["write_role"] = writeRole
+		resp["write_policy"] = writePolicyNameFor(org, repo)
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) handleDeprovision(w http.ResponseWriter, r *http.Request) {
@@ -186,14 +212,26 @@ func (s *Server) handleDeprovision(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.checkRoleOwner(w, roleName, func(owner string) bool { return strings.EqualFold(owner, org+"/"+repo) }) {
+	isOwner := func(owner string) bool { return strings.EqualFold(owner, org+"/"+repo) }
+	if !s.checkRoleOwner(w, roleName, isOwner) {
 		return
 	}
+	// Also when managed secrets have since been turned off. The write role's name
+	// may belong to another repository, whose access must stay.
+	writeRole := writeRoleNameFor(org, repo)
+	writeOwner, writeExists, ok := s.roleOwner(w, writeRole)
+	if !ok {
+		return
+	}
+	_, isManaged := s.managed[org]
+	hasWrite := isOwner(writeOwner) || (isManaged && !writeExists)
 
 	// Attempt both deletes even if one fails, to revoke as much access as possible.
-	_, roleErr := s.baoClient.Logical().Delete(fmt.Sprintf("auth/jwt/role/%s", roleName))
-	policyErr := s.baoClient.Sys().DeletePolicy(policyName)
-	if err := errors.Join(roleErr, policyErr); err != nil {
+	err = s.deleteAccess(roleName, policyName)
+	if hasWrite {
+		err = errors.Join(err, s.deleteAccess(writeRole, writePolicyNameFor(org, repo)))
+	}
+	if err != nil {
 		logBaoError("deprovisioning "+org+"/"+repo, err)
 		http.Error(w, "failed to deprovision repository", http.StatusInternalServerError)
 		return
@@ -206,26 +244,133 @@ func (s *Server) handleDeprovision(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// access is a JWT role and the policy it grants.
+type access struct {
+	role, policy, hcl string
+	claims            map[string]any // required in addition to the repository
+	ttl, maxTTL       string
+}
+
+// putAccess upserts a repository's policy and role. If that fails, it writes an
+// error response and returns false.
+func (s *Server) putAccess(w http.ResponseWriter, org, repo string, a access) bool {
+	if err := s.baoClient.Sys().PutPolicy(a.policy, a.hcl); err != nil {
+		logBaoError("writing policy "+a.policy, err)
+		http.Error(w, "failed to write policy", http.StatusInternalServerError)
+		return false
+	}
+
+	claims := map[string]any{"repository": org + "/" + repo}
+	maps.Copy(claims, a.claims)
+	roleData := map[string]any{
+		"role_type":       "jwt",
+		"bound_audiences": []string{fmt.Sprintf("https://github.com/%s", org)},
+		"bound_claims":    claims,
+		"user_claim":      "repository",
+		"token_policies":  []string{a.policy},
+		"token_ttl":       a.ttl,
+		"token_max_ttl":   a.maxTTL,
+	}
+	if _, err := s.baoClient.Logical().Write("auth/jwt/role/"+a.role, roleData); err != nil {
+		logBaoError("writing role "+a.role, err)
+		http.Error(w, "failed to write jwt role", http.StatusInternalServerError)
+		return false
+	}
+	return true
+}
+
+// deleteAccess attempts both deletes even if one fails.
+func (s *Server) deleteAccess(role, policy string) error {
+	_, roleErr := s.baoClient.Logical().Delete("auth/jwt/role/" + role)
+	return errors.Join(roleErr, s.baoClient.Sys().DeletePolicy(policy))
+}
+
 // checkRoleOwner reports whether roleName is unused or bound to a repository that
 // same accepts. Otherwise it writes an error response. Distinct inputs can share a
 // role name: OpenBao lowercases it, and "a-b/c" and "a/b-c" join identically.
 func (s *Server) checkRoleOwner(w http.ResponseWriter, roleName string, same func(owner string) bool) bool {
-	role, err := s.baoClient.Logical().Read(fmt.Sprintf("auth/jwt/role/%s", roleName))
-	if err != nil {
-		logBaoError("reading role "+roleName, err)
-		http.Error(w, "failed to read jwt role", http.StatusInternalServerError)
+	owner, exists, ok := s.roleOwner(w, roleName)
+	if !ok {
 		return false
 	}
-	if role == nil {
-		return true
-	}
-	claims, _ := role.Data["bound_claims"].(map[string]any)
-	owner, _ := claims["repository"].(string)
-	if !same(owner) {
+	if exists && !same(owner) {
 		http.Error(w, fmt.Sprintf("role %q already belongs to repository %q", roleName, owner), http.StatusConflict)
 		return false
 	}
 	return true
+}
+
+// roleOwner returns the repository a role is bound to, and whether the role
+// exists. If it can't be read, it writes an error response and ok is false.
+func (s *Server) roleOwner(w http.ResponseWriter, roleName string) (owner string, exists, ok bool) {
+	role, err := s.baoClient.Logical().Read("auth/jwt/role/" + roleName)
+	if err != nil {
+		logBaoError("reading role "+roleName, err)
+		http.Error(w, "failed to read jwt role", http.StatusInternalServerError)
+		return "", false, false
+	}
+	if role == nil {
+		return "", false, true
+	}
+	claims, _ := role.Data["bound_claims"].(map[string]any)
+	owner, _ = claims["repository"].(string)
+	return owner, true, true
+}
+
+// secretPaths returns the path under the KV mount that a repository can read, and
+// the one it manages, if any. By default a repository only reads its own path.
+// With managed secrets, workspace repository <tenant> also reads
+// <captain org>/<tenant>, and writes it from main. And captain repository <env>.<tenant> reads
+// <captain org>/<tenant>/<env> instead of its own path.
+func secretPaths(org, repo string, managed map[string]string) (read, manage string, err error) {
+	if captainOrg, ok := managed[org]; ok && validTenant.MatchString(repo) {
+		manage = captainOrg + "/" + repo
+	}
+	for _, captainOrg := range managed {
+		if org != captainOrg {
+			continue
+		}
+		// Its own path could be a whole tenant's, so never fall back to that.
+		env, tenant, _ := strings.Cut(repo, ".")
+		if !validEnv.MatchString(env) || !validTenant.MatchString(tenant) {
+			return "", "", fmt.Errorf("repository %q must be named <environment>.<tenant domain>, because %s has managed secrets", repo, org)
+		}
+		return org + "/" + tenant + "/" + env, "", nil
+	}
+	return org + "/" + repo, manage, nil
+}
+
+// repoPolicy returns the OpenBao policy for a repository. managedPath may be empty.
+// OpenTofu's vault_kv_secret_v2 reads metadata on every refresh, including in
+// pull requests, and writes it back when it updates a secret. Deleting metadata
+// removes every version for good, so only admins can do that.
+func repoPolicy(readPath, managedPath string, canWrite bool) string {
+	hcl := fmt.Sprintf(`
+path "secret/data/%s/*" {
+  capabilities = ["read"]
+}
+
+path "secret/metadata/%s/*" {
+  capabilities = ["list"]
+}
+`, readPath, readPath)
+	if managedPath != "" {
+		capabilities, metadata := `"read"`, `"read"`
+		if canWrite {
+			capabilities = `"create", "update", "read", "delete"`
+			metadata = `"read", "update"`
+		}
+		hcl += fmt.Sprintf(`
+path "secret/data/%s/*" {
+  capabilities = [%s]
+}
+
+path "secret/metadata/%s/*" {
+  capabilities = [%s]
+}
+`, managedPath, capabilities, managedPath, metadata)
+	}
+	return hcl
 }
 
 func policyNameFor(org, repo string) string {
@@ -236,15 +381,27 @@ func roleNameFor(org, repo string) string {
 	return fmt.Sprintf("github-%s-%s", org, repo)
 }
 
+func writePolicyNameFor(org, repo string) string {
+	return strings.ToLower(fmt.Sprintf("rw-%s-%s", org, repo))
+}
+
+func writeRoleNameFor(org, repo string) string {
+	return roleNameFor(org, repo) + "-write"
+}
+
 // provisionerPolicy returns the OpenBao policy the API needs to manage orgs.
-func provisionerPolicy(orgs []string) string {
+func provisionerPolicy(orgs []string, managed map[string]string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Generated by \"propolis policy\" for: %s\n", strings.Join(orgs, ", "))
 	for _, org := range orgs {
-		for _, path := range []string{
+		paths := []string{
 			"sys/policies/acl/" + policyNameFor(org, "*"),
-			"auth/jwt/role/" + roleNameFor(org, "*"),
-		} {
+			"auth/jwt/role/" + roleNameFor(org, "*"), // covers write roles too
+		}
+		if _, ok := managed[org]; ok {
+			paths = append(paths, "sys/policies/acl/"+writePolicyNameFor(org, "*"))
+		}
+		for _, path := range paths {
 			fmt.Fprintf(&b, "\npath %q {\n  capabilities = [\"create\", \"update\", \"read\", \"delete\"]\n}\n", path)
 		}
 	}
@@ -274,6 +431,36 @@ func parseOrgs(raw string) ([]string, error) {
 		return nil, errors.New("no organizations")
 	}
 	return orgs, nil
+}
+
+// parseManaged parses comma-separated <workspace org>:<captain org> pairs, and
+// returns the organizations spelled as in allowedOrgs. Each organization can be
+// in only one pair, so that no two workspaces can write the same path.
+func parseManaged(raw string, allowedOrgs []string) (map[string]string, error) {
+	managed := map[string]string{}
+	seen := map[string]bool{}
+	for _, pair := range strings.Split(raw, ",") {
+		if pair = strings.TrimSpace(pair); pair == "" {
+			continue
+		}
+		orgs := strings.Split(pair, ":")
+		if len(orgs) != 2 {
+			return nil, fmt.Errorf("invalid pair %q (expected <workspace org>:<captain org>)", pair)
+		}
+		for i, org := range orgs {
+			n := slices.IndexFunc(allowedOrgs, func(a string) bool { return strings.EqualFold(a, strings.TrimSpace(org)) })
+			if n < 0 {
+				return nil, fmt.Errorf("organization %q is not in ALLOWED_GITHUB_ORG", org)
+			}
+			orgs[i] = allowedOrgs[n]
+			if seen[strings.ToLower(orgs[i])] {
+				return nil, fmt.Errorf("organization %q is used more than once", orgs[i])
+			}
+			seen[strings.ToLower(orgs[i])] = true
+		}
+		managed[orgs[0]] = orgs[1]
+	}
+	return managed, nil
 }
 
 // parseRepo matches the organization case-insensitively, as GitHub does, and

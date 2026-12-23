@@ -137,7 +137,7 @@ path "auth/jwt/role/github-internal-GlueOps-*" {
   capabilities = ["create", "update", "read", "delete"]
 }
 `
-	if got := provisionerPolicy([]string{"GlueOps", "internal-GlueOps"}); got != want {
+	if got := provisionerPolicy([]string{"GlueOps", "internal-GlueOps"}, nil); got != want {
 		t.Fatalf("got:\n%s", got)
 	}
 }
@@ -157,6 +157,10 @@ func TestRoleOwnership(t *testing.T) {
 		t.Run(tc.method+" "+tc.repo, func(t *testing.T) {
 			var writes atomic.Int32
 			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "-write") {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
 				if r.Method == http.MethodGet {
 					fmt.Fprintf(w, `{"data":{"bound_claims":{"repository":%q}}}`, tc.owner)
 					return
@@ -203,5 +207,106 @@ func TestDisallowedOrgNeverReachesOpenBao(t *testing.T) {
 				t.Errorf("%s %s: got status %d after %d OpenBao calls, want 400 after 0", method, repo, w.Code, calls.Load())
 			}
 		}
+	}
+}
+
+func TestParseManaged(t *testing.T) {
+	orgs := []string{"Workspaces", "Captains", "Other", "More"}
+	got, err := parseManaged(" workspaces:captains, ,Other:More", orgs)
+	if err != nil || len(got) != 2 || got["Workspaces"] != "Captains" || got["Other"] != "More" {
+		t.Fatalf("got %v, error %v", got, err)
+	}
+	if got, err := parseManaged("", orgs); err != nil || len(got) != 0 {
+		t.Fatalf("unset: got %v, error %v", got, err)
+	}
+	for _, raw := range []string{
+		"Workspaces", "Workspaces:", ":Captains", "Workspaces:Captains:Other", "Workspaces:Unknown", "Workspaces:*",
+		"Workspaces:Workspaces", "Workspaces:Captains,Other:Captains", "Workspaces:Captains,Workspaces:Other", "Workspaces:Captains,Captains:Other",
+	} {
+		if got, err := parseManaged(raw, orgs); err == nil {
+			t.Errorf("parseManaged(%q) = %v, want error", raw, got)
+		}
+	}
+}
+
+func TestSecretPaths(t *testing.T) {
+	managed := map[string]string{"Workspaces": "Captains"}
+	for _, tc := range []struct {
+		org, repo   string
+		managed     map[string]string
+		read, write string
+		ok          bool
+	}{
+		{"Workspaces", "earth.example.com", managed, "Workspaces/earth.example.com", "Captains/earth.example.com", true},
+		{"Workspaces", ".github", managed, "Workspaces/.github", "", true},
+		{"Workspaces", "tools", managed, "Workspaces/tools", "", true},
+		{"Captains", "nonprod.earth.example.com", managed, "Captains/earth.example.com/nonprod", "", true},
+		{"Captains", "example.com", managed, "", "", false}, // its own path would be a whole tenant's
+		{"Captains", "tools", managed, "", "", false},
+		{"Captains", ".github", managed, "", "", false},
+		{"Captains", "nonprod..example.com", managed, "", "", false},
+		{"Captains", "nonprod...", managed, "", "", false},
+		{"GlueOps", "earth.example.com", managed, "GlueOps/earth.example.com", "", true},
+		{"Workspaces", "earth.example.com", nil, "Workspaces/earth.example.com", "", true},
+		{"Captains", "nonprod.earth.example.com", nil, "Captains/nonprod.earth.example.com", "", true},
+	} {
+		read, write, err := secretPaths(tc.org, tc.repo, tc.managed)
+		if read != tc.read || write != tc.write || (err == nil) != tc.ok {
+			t.Errorf("secretPaths(%s/%s, %v) = %q, %q, %v", tc.org, tc.repo, tc.managed, read, write, err)
+		}
+	}
+}
+
+func TestProvisionerPolicyCoversWritePolicies(t *testing.T) {
+	got := provisionerPolicy([]string{"Workspaces", "Captains"}, map[string]string{"Workspaces": "Captains"})
+	if !strings.Contains(got, `path "sys/policies/acl/rw-workspaces-*"`) || strings.Contains(got, "rw-captains") {
+		t.Fatalf("got:\n%s", got)
+	}
+}
+
+// A repository's write role can share its name with the role of a repository
+// called <repo>-write, which must keep its access.
+func TestWriteRoleOfAnotherRepository(t *testing.T) {
+	const repo = "Workspaces/earth.example.com"
+	for _, tc := range []struct {
+		name, method, writeOwner string
+		managed                  bool
+		want, writes             int
+	}{
+		{"provision", "POST", "", true, 200, 4},
+		{"provision again", "POST", repo, true, 200, 4},
+		{"provision with the name taken", "POST", repo + "-write", true, 409, 0},
+		{"provision after turning it off", "POST", repo, false, 200, 4},
+		{"provision unmanaged with the name taken", "POST", repo + "-write", false, 200, 2},
+		{"remove", "DELETE", repo, true, 200, 4},
+		{"remove after turning it off", "DELETE", repo, false, 200, 4},
+		{"remove with the name taken", "DELETE", repo + "-write", true, 200, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					writes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				} else if strings.HasSuffix(r.URL.Path, "-write") && tc.writeOwner != "" {
+					fmt.Fprintf(w, `{"data":{"bound_claims":{"repository":%q}}}`, tc.writeOwner)
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			s := &Server{baoClient: c, allowedOrgs: []string{"Workspaces", "Captains"}}
+			if tc.managed {
+				s.managed = map[string]string{"Workspaces": "Captains"}
+			}
+			h := s.handleProvision
+			if tc.method == "DELETE" {
+				h = s.handleDeprovision
+			}
+			w := httptest.NewRecorder()
+			h(w, httptest.NewRequest(tc.method, "/v1/repos", strings.NewReader(fmt.Sprintf(`{"repo_url":%q}`, repo))))
+			if w.Code != tc.want || int(writes.Load()) != tc.writes {
+				t.Fatalf("got status %d and %d writes, want %d and %d: %s", w.Code, writes.Load(), tc.want, tc.writes, w.Body)
+			}
+		})
 	}
 }

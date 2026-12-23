@@ -1,6 +1,6 @@
 # propolis
 
-An HTTP API that gives a GitHub repository read-only access to its own secrets in OpenBao. GitHub Actions workflows log in with GitHub OIDC, so no OpenBao credentials are stored in GitHub.
+An HTTP API that gives a GitHub repository read-only access to its own secrets in OpenBao. It can also let OpenTofu workspaces [write secrets for captain repositories](#let-workspaces-manage-captain-secrets). GitHub Actions workflows log in with GitHub OIDC, so no OpenBao credentials are stored in GitHub.
 
 Provisioning `GlueOps/example` creates:
 
@@ -116,6 +116,7 @@ Git and Docker builds ignore `.env`. For a deployment, put the same values in yo
 | `OPENBAO_SECRET_ID` | Yes | AppRole `secret_id` |
 | `PROVISIONER_API_KEY` | Yes | Key that callers of this API must send |
 | `ALLOWED_GITHUB_ORG` | No | Comma-separated organizations, spelled as on GitHub. Default: `GlueOps` |
+| `ALLOWED_MANAGED_SECRETS` | No | Lets workspace repositories [write secrets for captain repositories](#let-workspaces-manage-captain-secrets). Comma-separated `<workspace org>:<captain org>` pairs. Default: none |
 | `LISTEN_ADDR` | No | Default: `:8080` |
 
 Don't put quotes around values in `.env`: `docker run --env-file` would treat them as part of the value.
@@ -205,6 +206,64 @@ jobs:
           echo "Read test_key (length: ${#TEST_KEY})"
 ```
 
+## Let workspaces manage captain secrets
+
+By default, repositories can't write secrets. To let the OpenTofu workspaces in one organization write secrets for the captain repositories in another, pair the organizations. Both must also be in `ALLOWED_GITHUB_ORG`:
+
+```sh
+ALLOWED_MANAGED_SECRETS=example-workspaces:example-captains
+```
+
+Apply the [provisioner's policy](#2-create-the-provisioners-policy) again with both variables set, then restart the API. Repositories in those two organizations then get different access when they're provisioned:
+
+| Repository | Role | Usable from | Reads | Creates, updates and deletes |
+|---|---|---|---|---|
+| `example-workspaces/earth.example.com` | `github-<org>-<repo>` | Any branch | `secret/example-workspaces/earth.example.com/*`, `secret/example-captains/earth.example.com/*` | Nothing |
+| Same | `github-<org>-<repo>-write` | `main` only | Same | `secret/example-captains/earth.example.com/*` |
+| `example-captains/nonprod.earth.example.com` | `github-<org>-<repo>` | Any branch | `secret/example-captains/earth.example.com/nonprod/*` | Nothing |
+
+- A captain repository must be named `<environment>.<tenant domain>`, and the workspace must be named after the tenant domain. The API refuses to provision other names in the captain organization.
+- A captain repository doesn't read `secret/<org>/<repo>/`.
+- The write role only works for `push` and `workflow_dispatch` runs on `main`. **Protect `main` in the workspace repositories**, or anyone who can push to it can change the tenant's secrets.
+- Write tokens last an hour, to leave time to approve an apply.
+- When a workspace deletes a secret, for example with `tofu destroy` or by removing an environment, OpenBao keeps its old versions. An admin can restore one with `bao kv undelete`, or remove them all for good:
+
+  ```sh
+  bao kv metadata delete -mount=secret example-captains/earth.example.com/nonprod/config
+  ```
+
+- An organization can be in only one pair.
+
+A workflow that plans on pull requests and applies on `main` can choose the role like this:
+
+```yaml
+role: github-example-workspaces-earth.example.com${{ github.ref == 'refs/heads/main' && '-write' || '' }}
+```
+
+Changing this setting doesn't change existing access. Provision the affected repositories again to update it.
+
+## Read secrets yourself
+
+The roles above only work in GitHub Actions. People log in to OpenBao with their own account, and need a policy that covers the path.
+
+This prints a link to open in your browser, so it also works in a codespace. The token stays in your shell and isn't saved to disk:
+
+```sh
+export BAO_ADDR=https://vault.glueopshosted.com
+export BAO_TOKEN="$(
+  bao login -method=oidc -no-store -field=token \
+    role=headless \
+    callbackmode=device \
+    skip_browser=true
+)"
+```
+
+Then read a secret:
+
+```sh
+bao kv get -mount=secret GlueOps/example/config
+```
+
 ## Remove a repository's access
 
 This deletes the role and policy, but not the secrets.
@@ -289,5 +348,5 @@ The image is tagged with the version and the short commit SHA. Stable versions a
 | API returns 409 | The role belongs to another repository, or to this one with different casing. If the casing was wrong, `DELETE` the repository and provision it again |
 | API returns 500 | OpenBao refused the request; see the API log. Check the organization's policy rules and the `auth/jwt` mount |
 | Workflow login fails | The repository isn't provisioned, its casing is wrong, or `id-token: write` is missing |
-| Workflow gets 403 reading a secret | The path isn't under `secret/<org>/<repo>/` |
+| Workflow gets 403 reading a secret | The path isn't under `secret/<org>/<repo>/`, or the `secret_path` the API returned for a captain repository |
 | Workflow gets 404 reading a secret | The secret doesn't exist |
