@@ -45,6 +45,10 @@ login() {
 }
 write_secret() { request -H "X-Vault-Token: $TOKEN" -d '{"data":{"value":"managed"}}' "$OPENBAO/v1/secret/data/$1"; }
 read_secret() { request -H "X-Vault-Token: $TOKEN" "$OPENBAO/v1/secret/data/$1"; }
+read_metadata() { request -H "X-Vault-Token: $TOKEN" "$OPENBAO/v1/secret/metadata/$1"; }
+write_metadata() { request -H "X-Vault-Token: $TOKEN" -d '{"custom_metadata":{},"max_versions":0}' "$OPENBAO/v1/secret/metadata/$1"; }
+# delete_secret <path> [data|metadata]: metadata removes every version for good
+delete_secret() { request -X DELETE -H "X-Vault-Token: $TOKEN" "$OPENBAO/v1/secret/${2:-data}/$1"; }
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 jwt() {
@@ -161,15 +165,30 @@ check "workspace updates nonprod" 200 "$(write_secret captains/earth.example.com
 check "workspace writes prod" 200 "$(write_secret captains/earth.example.com/prod/config)"
 check "workspace writes another tenant" 403 "$(write_secret captains/mars.example.com/nonprod/config)"
 check "workspace writes its own secrets" 403 "$(write_secret workspaces/earth.example.com/config)"
+# OpenTofu's vault_kv_secret_v2 reads metadata on every refresh, and writes it on updates
+check "workspace reads nonprod metadata" 200 "$(read_metadata captains/earth.example.com/nonprod/config)"
+check "workspace reads another tenant's metadata" 403 "$(read_metadata captains/mars.example.com/nonprod/config)"
+check "workspace updates nonprod metadata" 204 "$(write_metadata captains/earth.example.com/nonprod/config)"
+check "workspace updates another tenant's metadata" 403 "$(write_metadata captains/mars.example.com/nonprod/config)"
+check "workspace writes a retired environment" 200 "$(write_secret captains/earth.example.com/old/config)"
+check "workspace deletes a retired environment" 204 "$(delete_secret captains/earth.example.com/old/config)"
+check "deleted secret is gone" 404 "$(read_secret captains/earth.example.com/old/config)"
+check "workspace deletes all versions" 403 "$(delete_secret captains/earth.example.com/old/config metadata)"
+check "workspace deletes another tenant's secret" 403 "$(delete_secret captains/mars.example.com/nonprod/config)"
+check "admin restores the deleted secret" value=managed "$(bao kv undelete -mount=secret -versions=1 captains/earth.example.com/old/config >/dev/null && printf value= && bao kv get -mount=secret -field=value captains/earth.example.com/old/config)"
 check "log in from a pull request" 200 "$(REF=refs/pull/1/merge EVENT=pull_request login github-workspaces-earth.example.com workspaces/earth.example.com)"
 TOKEN=$(jq -r '.auth.client_token // empty' "$BODY")
 check "pull request reads captain secrets" 200 "$(read_secret captains/earth.example.com/nonprod/config)"
 check "pull request writes captain secrets" 403 "$(write_secret captains/earth.example.com/nonprod/config)"
+check "pull request reads captain metadata" 200 "$(read_metadata captains/earth.example.com/nonprod/config)"
+check "pull request updates captain metadata" 403 "$(write_metadata captains/earth.example.com/nonprod/config)"
+check "pull request deletes captain secrets" 403 "$(delete_secret captains/earth.example.com/nonprod/config)"
 check "log in as the captain" 200 "$(login github-captains-nonprod.earth.example.com captains/nonprod.earth.example.com)"
 TOKEN=$(jq -r '.auth.client_token // empty' "$BODY")
 check "captain reads its environment" 200 "$(read_secret captains/earth.example.com/nonprod/config)"
 check "captain reads another environment" 403 "$(read_secret captains/earth.example.com/prod/config)"
 check "captain writes its environment" 403 "$(write_secret captains/earth.example.com/nonprod/config)"
+check "captain deletes its environment" 403 "$(delete_secret captains/earth.example.com/nonprod/config)"
 check "remove the workspace" 200 "$(api DELETE workspaces/earth.example.com)"
 check "write role after removal" 400 "$(login "$WRITE_ROLE" workspaces/earth.example.com)"
 TOKEN=$WRITE_TOKEN

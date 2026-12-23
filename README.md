@@ -216,7 +216,7 @@ ALLOWED_MANAGED_SECRETS=example-workspaces:example-captains
 
 Apply the [provisioner's policy](#2-create-the-provisioners-policy) again with both variables set, then restart the API. Repositories in those two organizations then get different access when they're provisioned:
 
-| Repository | Role | Usable from | Reads | Creates and updates |
+| Repository | Role | Usable from | Reads | Creates, updates and deletes |
 |---|---|---|---|---|
 | `example-workspaces/earth.example.com` | `github-<org>-<repo>` | Any branch | `secret/example-workspaces/earth.example.com/*`, `secret/example-captains/earth.example.com/*` | Nothing |
 | Same | `github-<org>-<repo>-write` | `main` only | Same | `secret/example-captains/earth.example.com/*` |
@@ -225,7 +225,13 @@ Apply the [provisioner's policy](#2-create-the-provisioners-policy) again with b
 - A captain repository must be named `<environment>.<tenant domain>`, and the workspace must be named after the tenant domain. The API refuses to provision other names in the captain organization.
 - A captain repository doesn't read `secret/<org>/<repo>/`.
 - The write role only works for `push` and `workflow_dispatch` runs on `main`. **Protect `main` in the workspace repositories**, or anyone who can push to it can change the tenant's secrets.
-- Write tokens last an hour, to leave time to approve an apply. Workspaces can't delete secrets.
+- Write tokens last an hour, to leave time to approve an apply.
+- When a workspace deletes a secret, for example with `tofu destroy` or by removing an environment, OpenBao keeps its old versions. An admin can restore one with `bao kv undelete`, or remove them all for good:
+
+  ```sh
+  bao kv metadata delete -mount=secret example-captains/earth.example.com/nonprod/config
+  ```
+
 - An organization can be in only one pair.
 
 A workflow that plans on pull requests and applies on `main` can choose the role like this:

@@ -341,6 +341,9 @@ func secretPaths(org, repo string, managed map[string]string) (read, manage stri
 }
 
 // repoPolicy returns the OpenBao policy for a repository. managedPath may be empty.
+// OpenTofu's vault_kv_secret_v2 reads metadata on every refresh, including in
+// pull requests, and writes it back when it updates a secret. Deleting metadata
+// removes every version for good, so only admins can do that.
 func repoPolicy(readPath, managedPath string, canWrite bool) string {
 	hcl := fmt.Sprintf(`
 path "secret/data/%s/*" {
@@ -352,15 +355,20 @@ path "secret/metadata/%s/*" {
 }
 `, readPath, readPath)
 	if managedPath != "" {
-		capabilities := `"read"`
+		capabilities, metadata := `"read"`, `"read"`
 		if canWrite {
-			capabilities = `"create", "update", "read"`
+			capabilities = `"create", "update", "read", "delete"`
+			metadata = `"read", "update"`
 		}
 		hcl += fmt.Sprintf(`
 path "secret/data/%s/*" {
   capabilities = [%s]
 }
-`, managedPath, capabilities)
+
+path "secret/metadata/%s/*" {
+  capabilities = [%s]
+}
+`, managedPath, capabilities, managedPath, metadata)
 	}
 	return hcl
 }
