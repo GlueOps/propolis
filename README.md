@@ -236,6 +236,28 @@ role: github-example-workspaces-earth.example.com${{ github.ref == 'refs/heads/m
 
 Changing this setting doesn't change existing access. Provision the affected repositories again to update it.
 
+## Read secrets yourself
+
+The roles above only work in GitHub Actions. People log in to OpenBao with their own account, and need a policy that covers the path.
+
+This prints a link to open in your browser, so it also works in a codespace. The token stays in your shell and isn't saved to disk:
+
+```sh
+export BAO_ADDR=https://vault.glueopshosted.com
+export BAO_TOKEN="$(
+  bao login -method=oidc -no-store -field=token \
+    role=headless \
+    callbackmode=device \
+    skip_browser=true
+)"
+```
+
+Then read a secret:
+
+```sh
+bao kv get -mount=secret GlueOps/example/config
+```
+
 ## Remove a repository's access
 
 This deletes the role and policy, but not the secrets.
